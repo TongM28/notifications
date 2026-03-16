@@ -1,0 +1,117 @@
+# Hướng Dẫn Chạy Hệ Thống Notification (Spring Boot + Kafka)
+
+Tài liệu này hướng dẫn chi tiết cách khởi động, kiểm thử và giải thích luồng hoạt động của hệ thống Notification gồm 3 service: `notification-api` (Producer), `notification-sms-host` (Consumer) và `notification-email-host` (Consumer).
+
+---
+
+## 🚀 1. Hướng Dẫn Khởi Động Hệ Thống
+
+Hệ thống được thiết kế để chạy cục bộ (localhost). Bạn cần cài đặt sẵn **Docker** và **Java 17 (kèm Maven)**.
+
+### Bước 1.1: Khởi động Kafka và Zookeeper
+Mở terminal (hoặc Command Prompt / PowerShell) và điều hướng đến thư mục gốc của project chứa file [docker-compose.yml](file:///c:/Users/Admin/Documents/notification/notification-system/docker-compose.yml) (`c:\Users\Admin\Documents\notification\notification-system`):
+
+```bash
+# Trong thư mục notification-system
+docker-compose up -d
+```
+> **Lưu ý**: Lệnh này sẽ tải image confluentinc/cp-kafka và cp-zookeeper về (nếu chưa có) và chạy ngầm. Hệ thống đã được cấu hình tự động tạo 2 topic `sms_jobs` và `email_jobs`. Hãy đợi khoảng 15-30 giây để Kafka khởi động hoàn tất.
+
+### Bước 1.2: Chạy các Spring Boot Services
+Bạn cần mở **3 cửa sổ Terminal (hoặc CMD/PowerShell) riêng biệt** để chạy 3 service cùng lúc.
+
+**Terminal 1: Chạy Producer API (Port 8080)**
+```bash
+cd notification-api
+mvn spring-boot:run
+```
+
+**Terminal 2: Chạy SMS Consumer (Port 8081)**
+```bash
+cd notification-sms-host
+mvn spring-boot:run
+```
+
+**Terminal 3: Chạy Email Consumer (Port 8082)**
+```bash
+cd notification-email-host
+mvn spring-boot:run
+```
+
+Khi cả 3 terminal đều in ra dòng chữ kiểu `Started ...Application in ... seconds` nghĩa là hệ thống đã sẵn sàng.
+
+---
+
+## 🧪 2. Hướng Dẫn Test API
+
+Khi các service đã chạy, bạn có thể kiểm thử bằng cách gửi HTTP POST request đến API Producer (port 8080). Bạn có thể dùng **Postman**, **cURL** (trên Git Bash, WSL), hoặc PowerShell.
+
+### Kịch bản 1: Gửi Notification qua kênh SMS
+
+**Dùng cURL (Git Bash/WSL):**
+```bash
+curl -X POST http://localhost:8080/api/notifications \
+     -H "Content-Type: application/json" \
+     -d '{
+           "channel": "SMS",
+           "recipient": "+84987654321",
+           "templateId": "OTP_MSG",
+           "message": "Ma OTP cua ban la 123456"
+         }'
+```
+
+**Kết quả kỳ vọng:**
+1. Lệnh curl trả về HTTP Code `202 Accepted` ngay lập tức.
+2. Kiểm tra log trên **Terminal 2 (SMS Consumer)**, bạn sẽ thấy thông báo:
+   ```text
+   [SMS-HOST] Received SMS job: NotificationRequest{channel=SMS, recipient='+84987654321', templateId='OTP_MSG', message='Ma OTP cua ban la 123456'}
+   ```
+3. Log trên Terminal 3 (Email Consumer) im lặng (KHÔNG nhận được).
+
+---
+
+### Kịch bản 2: Gửi Notification qua kênh EMAIL
+
+**Dùng cURL (Git Bash/WSL):**
+```bash
+curl -X POST http://localhost:8080/api/notifications \
+     -H "Content-Type: application/json" \
+     -d '{
+           "channel": "EMAIL",
+           "recipient": "khachhang@example.com",
+           "templateId": "WELCOME_EMAIL",
+           "message": "Chao mung ban den voi he thong!"
+         }'
+```
+
+**Kết quả kỳ vọng:**
+1. Lệnh curl trả về HTTP Code `202 Accepted` ngay lập tức.
+2. Kiểm tra log trên **Terminal 3 (Email Consumer)**, bạn sẽ thấy thông báo:
+   ```text
+   [EMAIL-HOST] Received EMAIL job: NotificationRequest{channel=EMAIL, recipient='khachhang@example.com', templateId='WELCOME_EMAIL', message='Chao mung ban den voi he thong!'}
+   ```
+3. Log trên Terminal 2 (SMS Consumer) im lặng.
+
+---
+
+## 🔄 3. Giải Thích Luồng Chạy (Workflow)
+
+Để dễ hình dung, khi bạn thực hiện `Kịch bản 1` (Gửi SMS), dữ liệu sẽ di chuyển theo luồng sau:
+
+### Bước 1: Tiếp nhận Request (Tại `notification-api`)
+- Client gọi thư POST `/api/notifications` gửi kèm 1 đoạn JSON.
+- Spring Boot tự động map JSON này thành object `NotificationRequest` (DTO).
+- Tại hàm `sendNotification` trong `NotificationController`, hệ thống kiểm tra trường `channel`. Tham số `request.getChannel()` là `SMS`.
+- Từ đó, code chọn Topic đích là `"sms_jobs"`.
+- `KafkaTemplate` sẽ thực hiện việc Serialize (biến đổi) object `NotificationRequest` ngược lại thành JSON String, và đẩy String đó sang cho Kafka Broker quản lý.
+- Controller trả về kết quả `202 Accepted` cho user ngay mà không đợi xử lý gửi tin thật. (Giao tiếp bất đồng bộ).
+
+### Bước 2: Lưu trữ Message (Tại Kafka Broker)
+- Message JSON đi vào Kafka, được đẩy vào hàng đợi của Topic có tên là `sms_jobs`.
+- Message nằm ở đó chờ được lấy ra (Kafka lưu trữ an toàn xuống đĩa).
+
+### Bước 3: Tiêu thụ Message (Tại `notification-sms-host`)
+- App `notification-sms-host` lúc khởi động đã liên tục duy trì kết nối tới Kafka Broker và "lắng nghe" topic `sms_jobs` nhờ annotation `@KafkaListener(topics = "sms_jobs")`.
+- Ngay khi có message mới rớt vào topic, Kafka đẩy message về cho service này.
+- Cấu hình `JsonDeserializer` tự động parse chuỗi JSON nhận được trở lại thành Object `NotificationRequest`.
+- Hàm `consume` trong `SmsConsumer` được kích hoạt truyền vào object DTO, tiến hành in nội dung ra Console (vào thời điểm này, trong thực tế sẽ gọi API của viễn thông, Twilio, v.v... để gửi SMS thật).

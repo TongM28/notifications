@@ -1,0 +1,83 @@
+# Tài Liệu Toàn Diện: Hệ Thống Notification (Spring Boot + Kafka)
+
+Tài liệu này cung cấp bức tranh toàn cảnh về kiến trúc và luồng đi của dữ liệu từ khi người dùng gọi API cho đến khi xử lý xong, kèm theo chỉ dẫn chính xác đến các đoạn code quan trọng. Bạn có thể dùng tài liệu này làm cẩm nang để học thuộc hoặc trình bày trực tiếp cho người khác.
+
+---
+
+## 1. Kiến Trúc Tổng Thể (System Architecture)
+Hệ thống sử dụng mô hình **Event-Driven Architecture** (Kiến trúc hướng sự kiện) với Kafka đóng vai trò là Message Broker (trạm trung chuyển) trung tâm để giao tiếp **bất đồng bộ**.
+
+Hệ thống gồm 4 thành phần thực thể:
+1. **Producer (notification-api):** Nhận HTTP Request từ người dùng, đóng gói dữ liệu và ném vào trạm trung chuyển (Kafka).
+2. **Message Broker (Kafka Server):** Nhận tin nhắn từ Producer, phân loại vào các "hộp thư" (Topic) là `sms_jobs` hoặc `email_jobs` và lưu trữ an toàn.
+3. **SMS Consumer (notification-sms-host):** Luôn túc trực tại hộp thư `sms_jobs` của Kafka, hễ có thư là kéo về xử lý rẽ nhánh gửi tin nhắn điện thoại.
+4. **Email Consumer (notification-email-host):** Luôn túc trực tại hộp thư `email_jobs` của Kafka, hễ có thư là kéo về xử lý gửi Email.
+
+---
+
+## 2. Bản Đồ Code Vị Trí & Chi Tiết Luồng Chạy (End-to-End Flow & Map)
+
+Đường đi của 1 tin nhắn sẽ trải qua 4 trạm sau (Hãy bám sát các luồng này khi giải thích code):
+
+### Trạm 1: Hạ tầng Kafka & Topic
+- **Diễn biến:** Trước khi có bất kỳ service code Java nào chạy, Kafka Broker (Server) và Zookeeper phải được dựng lên. Các hộp thư (Topic) cũng phải được tạo sẵn.
+- **Vị trí cấu hình:** Nằm ngoài cùng thư mục gốc, file [docker-compose.yml](file:///c:/Users/Admin/Documents/notification-system/docker-compose.yml).
+  - Khối service `kafka` và `zookeeper` là để khởi chạy hạ tầng Server ở cổng `9092`.
+  - Khối service `init-kafka`: Chứa tập lệnh script shell (từ dòng 31) giúp tự động tạo sẵn vòng đợi là 2 topic: `--topic sms_jobs` và `--topic email_jobs` khi hệ thống vừa chạy lên.
+
+### Trạm 2: Tiếp nhận Request tại API (Producer)
+- **Diễn biến:** 
+   1. Người dùng gọi API `POST /api/notifications` kèm nội dung JSON chứa trường `channel` (`SMS` hoặc `EMAIL`).
+   2. Spring Boot tự động "dịch" (Deserialize) cục JSON này thành một Object Java tên là [NotificationRequest](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java#3-41).
+   3. Controller kiểm tra trường `channel` đó. Nếu chữ là `SMS` thì chọn gửi đến hộp thư Kafka tên là `sms_jobs`, ngược lại thì chọn `email_jobs`.
+   4. Object [NotificationRequest](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java#3-41) được `KafkaTemplate` tự động biến ngược lại thành JSON String, đóng gói và gửi qua mạng đến Kafka Broker cổng `9092`.
+   5. Server trả ngay lại mã `202 Accepted` cho người dùng mà không cần đợi gửi SMS có trúng đích hay không.
+- **Dẫn chứng Code:** 
+  - **Dịch JSON (DTO):** Mở file [NotificationRequest.java](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java) có chứa tham số tĩnh tên là Enum [Channel.java](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/Channel.java) (`SMS`, `EMAIL`).
+  - **Controller Xử Lý:** Chỉ thẳng vào file [NotificationController.java](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/controller/NotificationController.java):
+    - Dòng chia ngã rẽ topic: `String topic = request.getChannel() == Channel.SMS ? "sms_jobs" : "email_jobs";`
+    - Dòng bắn đi Kafka thật sự: `kafkaTemplate.send(topic, request);`
+
+### Trạm 3: Phân phối và Lưu Chữ (Kafka Broker)
+- **Diễn biến:** Tin nhắn đi vào Kafka và nằm im thít tại hàng đợi của 1 topic (`sms_jobs`) để chờ bọn Consumer tới lấy. Việc lưu trữ này đảm bảo an toàn tuyệt đối. Nếu Consumer có lỡ bị tắt máy (sập server rớt mạng) thì tin nhắn vẫn nằm an toàn trên đĩa của Kafka Server chờ ngày Consumer bật lại để kéo về chạy tiếp.
+
+### Trạm 4: Tiêu thụ Message tại Consumer
+- **Diễn biến (Ví dụ với sms_jobs):**
+   1. App `notification-sms-host` khi vừa được bật bằng lệnh Maven thì luôn luôn gác cổng tại hộp thư `sms_jobs`.
+   2. Khi có tin nhắn rớt vào, do Kafka đã kết nối sẵn với app, sẽ chủ động đẩy message (chứa JSON) về cho Service này.
+   3. Spring Kafka được cài đặt đằng sau sẽ tự động dịch JSON (Deserialize) một lần nữa để khôi phục lại Object [NotificationRequest](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java#3-41).
+   4. Object này được đẩy vô tay hàm `consume` (Consumer Listener) xử lý, in ra Console log. (Trong dự án môi trường làm việc thật, thay vì in lệnh `System.out.println`, chúng ta sẽ code thêm các đoạn REST Call đến hạ tầng của bên tổng đài điện thoại).
+- **Dẫn chứng Code SMS Consumer:**
+  - **Vị trí file:** [SmsConsumer.java](file:///c:/Users/Admin/Documents/notification-system/notification-sms-host/src/main/java/com/example/notificationsmshost/consumer/SmsConsumer.java)
+  - **Điểm nhấn:** Annotation trói hàm với hộp thư `@KafkaListener(topics = "sms_jobs", groupId = "sms-group")`.
+- **Dẫn chứng Code Email Consumer:**
+  - **Vị trí file:** [EmailConsumer.java](file:///c:/Users/Admin/Documents/notification-system/notification-email-host/src/main/java/com/example/notificationemailhost/consumer/EmailConsumer.java)
+  - **Điểm nhấn:** Annotation trói hàm với hộp thư `@KafkaListener(topics = "email_jobs", groupId = "email-group")`.
+
+---
+
+## 3. Câu Hỏi "Bắt Bí" Thường Gặp Để Trình Bày Như Pro (Q&A)
+
+**Q: Tại sao lại áp dụng Kafka ở đây mà không gọi trực tiếp hàm xử lý SMS/Email liền trên API?**
+**Trình Bày:** Nhằm tối đa hóa hiệu năng và tránh "Hội chứng Chờ đợi" (Synchronous Blocking). Nếu ta bắn trực tiếp qua SMS, lỡ mạng Viễn thông xử lý chạm hoặc lag (phải mất 5 giây), người dùng phải treo máy xoay bánh răng 5 giây mới nhận được phản hồi. Thay vào đó ta thả vào Kafka mất đúng 0.01 giây, báo về người dùng "Đã Xử Lý" ngay lập tức (`202 Accepted`), phần còn lại các Worker Consumer tự động ôm chạy đằng sau (`Asynchronous`).
+
+**Q: Làm sao Consumer và Producer nói chuyện và hiểu cấu trúc của nhau truyền sang?**
+**Trình Bày:** Tất cả đều phải chung 1 định dạng "Tiếng Anh" là JSON. Phía Producer sử dụng `JsonSerializer` để chép JSON xuống Kafka và Consumer xài `JsonDeserializer` để đắp nặn từ cấu trúc JSON đó lên lại thành Class Object Java. Cả 2 service Consumer và Producer bắt buộc phải có Class DTO [NotificationRequest](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java#3-41) với các trường và tên biến y xì đúc nhau (Cả 3 service tốn chỗ tạo file [NotificationRequest.java](file:///c:/Users/Admin/Documents/notification-system/notification-api/src/main/java/com/example/notificationapi/dto/NotificationRequest.java) 3 lần là vì vậy).
+
+**Q: Consumer biết tìm cổng Kafka ở đâu để nối vào?**
+**Trình Bày:** Nó được config trước ở application.yml. Mở thư mục `src/main/resources/application.yml` của Consumer (hay Producer) bất kỳ, có dòng chốt: `spring.kafka.bootstrap-servers: localhost:9092`.
+
+---
+
+## 4. Cách Demo Trực Tiếp Dành Cho Buổi Trình Bày (Demo Flow)
+
+Cách chứng minh hệ thống hoạt động hoàn hảo và tách bạch 2 luồng:
+1. **Chia màn hình:** Mở sẵn song song **2 cửa sổ Terminal** của Service `SMS Consumer` (Bên trái) và `EMAIL Consumer` (Bên phải). 
+2. **Mở Postman / cURL:**
+3. **Thuyết trình kịch bản 1 (SMS):** "Bây giờ em sẽ gửi 1 tin SMS, hệ thống sẽ đẩy vào nhánh sms_jobs. Mời anh chị nhìn Terminal SMS bên trái". 
+   - *Hành động:* Gửi cURL với biến `"channel": "SMS"`.
+   - *Kết quả:* Log màn hình bên SMS nhảy dòng `[SMS-HOST] Received SMS job...`. Màn hình Email bên phải dậm chân tại chỗ.
+4. **Thuyết trình kịch bản 2 (Email):** "Giờ em giữ nguyên nội dung nhưng đổi đường truyền sang Email. Code kiểm tra nhánh `EMAIL` sẽ chặn Topic gửi vào `email_jobs`".
+   - *Hành động:* Gửi cURL sửa `"channel": "EMAIL"`.
+   - *Kết quả:* Log Email bên phải nhảy nảy lên `[EMAIL-HOST] Received EMAIL job...`, trong khi SMS bên trái hoàn toàn im lặng.
+👉 *Chốt lại: Module tách biệt hoàn toàn theo lý thuyết Event-Driven, không tranh chấp tài nguyên của nhau.*
